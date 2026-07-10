@@ -1,0 +1,2 @@
+# Auto-generated files go here (parts.csv, embeddings.npy, faiss.index)
+# These are git-ignored; regenerate with: python run.py --mode pipeline

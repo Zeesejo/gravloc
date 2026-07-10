@@ -1,0 +1,31 @@
+# Core extraction
+pdfplumber>=0.10.0
+tabula-py>=2.9.0
+spacy>=3.7.0
+
+# Embeddings & vector search
+sentence-transformers>=2.7.0
+faiss-cpu>=1.8.0
+numpy>=1.26.0
+
+# LLM & RAG
+openai>=1.30.0
+langchain>=0.2.0
+langchain-openai>=0.1.0
+langchain-community>=0.2.0
+
+# RFQ generation
+fpdf2>=2.7.0
+jinja2>=3.1.0
+
+# UI
+streamlit>=1.35.0
+
+# Utilities
+pandas>=2.2.0
+python-dotenv>=1.0.0
+requests>=2.31.0
+tqdm>=4.66.0
+
+# Optional: Pinecone
+# pinecone-client>=3.0.0
