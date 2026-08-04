@@ -1,17 +1,20 @@
-"""
-Semantic Searcher
-=================
-Given a natural-language query, returns ranked parts from the catalog.
+"""Semantic component search with explicit engineering-review metadata."""
 
-Usage:
-    from src.search.searcher import search
-    results = search("coupler for 45mm flange, 10kN, excavator, cold climate")
-"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Mapping
+
 import numpy as np
 import pandas as pd
-from sentence_transformers import SentenceTransformer
-from typing import List, Dict
-from config import PARTS_CSV, EMBEDDINGS_NPY, FAISS_INDEX, EMBEDDING_MODEL, SAFETY_CRITICAL_TYPES
+
+from config import (
+    EMBEDDING_MODEL,
+    ENGINEERING_REVIEW_TYPES,
+    MODEL_CACHE_DIR,
+    PARTS_CSV,
+    VERIFIED_STATUSES,
+    pipeline_is_current,
+)
 from src.search.index import load_index
 
 _model = None
@@ -19,49 +22,156 @@ _index = None
 _df = None
 
 
-def _load_resources():
+def reset_cache() -> None:
     global _model, _index, _df
+    _model = _index = _df = None
+
+
+def _load_resources() -> None:
+    global _model, _index, _df
+    if _model is None or _index is None or _df is None:
+        if not pipeline_is_current():
+            raise RuntimeError("Generated search data is missing or stale. Run the pipeline again.")
     if _model is None:
-        _model = SentenceTransformer(EMBEDDING_MODEL)
+        from sentence_transformers import SentenceTransformer
+
+        _model = SentenceTransformer(EMBEDDING_MODEL, cache_folder=str(MODEL_CACHE_DIR))
     if _index is None:
         _index = load_index()
     if _df is None:
         _df = pd.read_csv(PARTS_CSV)
+    if int(_index.ntotal) != len(_df):
+        raise RuntimeError("FAISS index and catalog row counts differ. Rebuild the pipeline.")
 
 
-def search(query: str, top_k: int = 5) -> List[Dict]:
-    """
-    Semantic search over the parts catalog.
+def _python_value(value: Any) -> Any:
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
 
-    Args:
-        query: Natural language or engineering spec query
-        top_k: Number of results to return
 
-    Returns:
-        List of dicts with part fields + score + safety_warning flag
-    """
+def _number(value: Any) -> float | None:
+    value = _python_value(value)
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _matches_filters(row: Mapping[str, Any], filters: Mapping[str, Any]) -> bool:
+    product_type = str(filters.get("product_type") or "").strip().lower()
+    if product_type and product_type != "all":
+        if str(row.get("product_type") or "").strip().lower() != product_type:
+            return False
+
+    numeric_rules = (
+        ("max_mass_kg", "mass_kg", "max"),
+        ("max_power_w", "power_w", "max"),
+        ("min_radiation_krad", "radiation_tolerance_krad", "min"),
+    )
+    for filter_name, field_name, direction in numeric_rules:
+        limit = _number(filters.get(filter_name))
+        if limit is None:
+            continue
+        actual = _number(row.get(field_name))
+        if actual is None or (direction == "max" and actual > limit) or (
+            direction == "min" and actual < limit
+        ):
+            return False
+    return True
+
+
+def search(
+    query: str,
+    top_k: int = 5,
+    filters: Mapping[str, Any] | None = None,
+) -> List[Dict[str, Any]]:
+    """Rank records; similarity and filters are not compliance determinations."""
+    if not query or not query.strip():
+        raise ValueError("Search query must not be empty.")
+    if top_k <= 0:
+        raise ValueError("top_k must be greater than zero.")
     _load_resources()
 
-    query_vec = _model.encode([query], normalize_embeddings=True).astype("float32")
-    scores, indices = _index.search(query_vec, top_k)
+    candidate_count = len(_df)
+    query_vector = np.asarray(
+        _model.encode([query], normalize_embeddings=True), dtype="float32"
+    )
+    scores, indices = _index.search(query_vector, candidate_count)
 
-    results = []
-    for score, idx in zip(scores[0], indices[0]):
-        if idx == -1:
+    results: List[Dict[str, Any]] = []
+    for score, index_position in zip(scores[0], indices[0]):
+        if index_position < 0 or index_position >= len(_df):
             continue
-        row = _df.iloc[idx].to_dict()
-        row["score"] = float(score)
-        row["safety_warning"] = (
-            str(row.get("product_type", "")).lower() in SAFETY_CRITICAL_TYPES
+        row = {key: _python_value(value) for key, value in _df.iloc[index_position].items()}
+        if filters and not _matches_filters(row, filters):
+            continue
+
+        product_type = str(row.get("product_type") or "").lower()
+        verification_status = str(row.get("verification_status") or "unknown").lower()
+        is_verified_source = verification_status in VERIFIED_STATUSES
+        row.update(
+            {
+                "score": float(score),
+                "source_verified": is_verified_source,
+                "requires_engineering_review": (
+                    not is_verified_source or product_type in ENGINEERING_REVIEW_TYPES
+                ),
+                "safety_warning": (
+                    not is_verified_source or product_type in ENGINEERING_REVIEW_TYPES
+                ),
+                "match_status": (
+                    "SOURCE VERIFIED - APPLICATION REVIEW REQUIRED"
+                    if is_verified_source
+                    else "UNVERIFIED - ENGINEERING REVIEW REQUIRED"
+                ),
+            }
         )
         results.append(row)
-
+        if len(results) >= min(top_k, len(_df)):
+            break
     return results
 
 
+COMPARISON_FIELDS = (
+    "part_number",
+    "product_name",
+    "product_type",
+    "manufacturer",
+    "mass_kg",
+    "power_w",
+    "supply_voltage_v",
+    "operating_temperature_c",
+    "radiation_tolerance_krad",
+    "qualification_status",
+    "lead_time_weeks",
+    "unit_price_usd",
+    "datasheet_source",
+    "verification_status",
+    "match_status",
+)
+
+
+def build_comparison(results: List[Mapping[str, Any]]) -> pd.DataFrame:
+    """Return a presentation-safe comparison table with one string type."""
+    rows = []
+    for result in results:
+        rows.append(
+            {
+                field: "Not provided" if _python_value(result.get(field)) is None else str(result.get(field))
+                for field in COMPARISON_FIELDS
+            }
+        )
+    return pd.DataFrame(rows, columns=COMPARISON_FIELDS)
+
+
 if __name__ == "__main__":
-    results = search("tilt valve cold climate excavator")
-    for r in results:
-        print(f"[{r['score']:.3f}] {r['product_name']} ({r['product_type']})")
-        if r["safety_warning"]:
-            print("  ⚠️  SAFETY-CRITICAL: Verify with Gravloc Engineering before ordering")
+    for result in search("reaction wheel for a radiation-tolerant small spacecraft"):
+        print(f"[{result['score']:.3f}] {result['product_name']} - {result['match_status']}")

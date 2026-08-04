@@ -18,6 +18,8 @@ env/
 data/processed/parts.csv
 data/processed/embeddings.npy
 data/processed/faiss.index
+data/processed/pipeline_manifest.json
+data/processed/model_cache/
 data/rfq_output/
 
 # IDE

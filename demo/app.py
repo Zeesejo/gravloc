@@ -1,213 +1,232 @@
-"""
-Gravloc AI Demo - Streamlit App
-================================
-Run with: streamlit run demo/app.py
+"""Streamlit interface for the Gravloc spacecraft-hardware prototype."""
 
-Tabs:
-  1. Product Search  - Semantic search
-  2. AI Assistant    - RAG chatbot
-  3. RFQ Generator   - Generate prefilled RFQ PDF / email
-"""
+from __future__ import annotations
+
 import sys
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import streamlit as st
 import pandas as pd
-from config import PARTS_CSV, SAFETY_CRITICAL_TYPES
+import streamlit as st
 
-st.set_page_config(
-    page_title="Gravloc AI",
-    page_icon="⚙️",
-    layout="wide",
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-# ── Sidebar ────────────────────────────────────────────────────────────────
-st.sidebar.title("⚙️ Gravloc AI")
-st.sidebar.markdown(
-    "AI-powered product discovery, chatbot, and RFQ generation "
-    "for Gravloc mechanical safety valves and couplers."
-)
-st.sidebar.markdown("---")
-st.sidebar.caption("Pipeline status")
+from config import PARTS_CSV, pipeline_is_current, write_pipeline_manifest
+
+st.set_page_config(page_title="Gravloc Space Hardware", page_icon="🛰️", layout="wide")
+
 
 @st.cache_resource
 def load_pipeline():
-    """Load all pipeline components once."""
-    # Ensure index exists; if not, run pipeline automatically
-    from config import FAISS_INDEX, PARTS_CSV
-    if not FAISS_INDEX.exists() or not PARTS_CSV.exists():
-        st.sidebar.warning("Running pipeline setup (first run)...")
+    """Build missing or stale generated artifacts, then cache runtime objects."""
+    if not pipeline_is_current():
+        st.sidebar.warning("Building the local search index...")
         from src.extraction.extractor import run_extraction
         from src.search.embedder import build_embeddings
         from src.search.index import build_index
-        df = run_extraction()
-        build_embeddings(df)
-        build_index()
-    from src.search.searcher import search
+        from src.search.searcher import reset_cache
+
+        frame = run_extraction()
+        if frame.empty:
+            raise RuntimeError("No component records are available.")
+        embeddings = build_embeddings(frame)
+        index = build_index(embeddings)
+        if index.ntotal != len(frame):
+            raise RuntimeError("Index and catalog row counts differ.")
+        write_pipeline_manifest(len(frame))
+        reset_cache()
+
     from src.chatbot.rag import GravlocChatbot
-    chatbot = GravlocChatbot()
-    return search, chatbot
+    from src.search.searcher import build_comparison, search
+
+    return search, build_comparison, GravlocChatbot()
+
+
+st.sidebar.title("🛰️ Gravloc")
+st.sidebar.markdown(
+    "Spacecraft-hardware discovery, engineering comparison, and procurement-enquiry prototype."
+)
+st.sidebar.warning(
+    "The bundled catalog is synthetic demo data. Similarity is not compliance, and every "
+    "technical or commercial value requires verification."
+)
 
 try:
-    search_fn, chatbot = load_pipeline()
-    st.sidebar.success("Pipeline ready ✓")
-except Exception as e:
-    st.sidebar.error(f"Pipeline error: {e}")
+    search_fn, comparison_fn, chatbot = load_pipeline()
+    st.sidebar.success("Local pipeline ready")
+except Exception as exc:
+    st.sidebar.error(f"Pipeline error: {exc}")
     st.stop()
 
-# ── Main tabs ──────────────────────────────────────────────────────────────
-tab1, tab2, tab3 = st.tabs(["🔍 Product Search", "🤖 AI Assistant", "📋 RFQ Generator"])
+search_tab, assistant_tab, rfq_tab = st.tabs(
+    ["🔎 Search & compare", "🤖 Grounded assistant", "📋 RFQ draft"]
+)
 
-# ─── Tab 1: Semantic Search ────────────────────────────────────────────────
-with tab1:
-    st.header("Semantic Product Search")
+with search_tab:
+    st.header("Spacecraft component search")
     st.caption(
-        "Search in engineering terms — e.g. *'coupler for 45mm flange, 10kN shear, cold climate'*"
+        "Search by engineering intent, then use filters as preliminary screening only. "
+        "Final selection requires interface and qualification review."
     )
-
     query = st.text_input(
-        "Search query",
-        placeholder="e.g. tilt valve for excavator cold climate -30C",
+        "Engineering query",
+        placeholder="e.g. radiation-tolerant flight computer below 2 kg and 25 W",
         key="search_query",
     )
-    top_k = st.slider("Results to show", 1, 10, 5)
 
-    if query:
-        with st.spinner("Searching..."):
-            results = search_fn(query, top_k=top_k)
+    filter_col1, filter_col2, filter_col3, filter_col4 = st.columns(4)
+    with filter_col1:
+        catalog_for_filters = pd.read_csv(PARTS_CSV)
+        product_types = ["All"] + sorted(
+            catalog_for_filters["product_type"].dropna().astype(str).unique().tolist()
+        )
+        product_type = st.selectbox("Component type", product_types)
+    with filter_col2:
+        max_mass = st.number_input("Maximum mass (kg)", min_value=0.0, value=0.0, step=0.5)
+    with filter_col3:
+        max_power = st.number_input("Maximum power (W)", min_value=0.0, value=0.0, step=5.0)
+    with filter_col4:
+        min_radiation = st.number_input(
+            "Minimum radiation (krad)", min_value=0.0, value=0.0, step=5.0
+        )
+
+    top_k = st.slider("Results", min_value=1, max_value=8, value=5)
+    if query.strip():
+        filters = {
+            "product_type": product_type,
+            "max_mass_kg": max_mass or None,
+            "max_power_w": max_power or None,
+            "min_radiation_krad": min_radiation or None,
+        }
+        with st.spinner("Searching local catalog..."):
+            results = search_fn(query, top_k=top_k, filters=filters)
+        st.session_state["latest_results"] = results
 
         if not results:
-            st.warning("No results found.")
+            st.warning("No record passed the current semantic query and filters.")
         else:
-            for i, r in enumerate(results):
-                score_pct = int(r["score"] * 100)
-                with st.expander(
-                    f"#{i+1}  **{r.get('product_name', 'N/A')}**  "
-                    f"[{r.get('part_number', 'N/A')}]  —  Match: {score_pct}%",
-                    expanded=(i == 0),
-                ):
-                    if r.get("safety_warning"):
-                        st.error(
-                            "⚠️ SAFETY-CRITICAL PRODUCT — "
-                            "Verify with Gravloc Engineering before ordering."
-                        )
-                    col1, col2, col3 = st.columns(3)
-                    col1.metric("Rated Load", f"{r.get('rated_load_kn', 'N/A')} kN")
-                    col2.metric("Flange Size", f"{r.get('flange_size_mm', 'N/A')} mm")
-                    col3.metric("Pressure", f"{r.get('operating_pressure_bar', 'N/A')} bar")
+            for position, result in enumerate(results, 1):
+                title = (
+                    f"{position}. {result.get('product_name') or 'Unnamed component'} "
+                    f"[{result.get('part_number') or 'no part number'}] - similarity "
+                    f"{result['score']:.3f}"
+                )
+                with st.expander(title, expanded=position == 1):
+                    st.error(result["match_status"])
+                    metric1, metric2, metric3 = st.columns(3)
+                    metric1.metric("Mass", f"{result.get('mass_kg') or 'N/A'} kg")
+                    power_value = result.get("power_w")
+                    metric2.metric("Power", f"{power_value if power_value is not None else 'N/A'} W")
+                    metric3.metric(
+                        "Radiation",
+                        f"{result.get('radiation_tolerance_krad') or 'N/A'} krad",
+                    )
+                    st.write(f"**Type:** {result.get('product_type') or 'Not provided'}")
+                    st.write(f"**Manufacturer:** {result.get('manufacturer') or 'Not provided'}")
+                    st.write(
+                        f"**Qualification:** {result.get('qualification_status') or 'Not provided'}"
+                    )
+                    st.write(
+                        f"**Source:** `{result.get('datasheet_source') or 'Not provided'}` "
+                        f"({result.get('source_kind') or 'unknown source kind'})"
+                    )
+                    if st.button(
+                        f"Use {result.get('part_number')} in RFQ",
+                        key=f"choose_rfq_{position}",
+                    ):
+                        st.session_state["rfq_part_number"] = result.get("part_number")
+                        st.info("Selected. Open the RFQ draft tab to continue.")
 
-                    col4, col5 = st.columns(2)
-                    col4.write(f"**Temperature:** {r.get('temperature_range_c', 'N/A')} °C")
-                    col5.write(f"**Material:** {r.get('material', 'N/A')}")
+            st.subheader("Comparison")
+            st.caption(
+                "Values are displayed side by side; the table does not declare a compliant winner."
+            )
+            st.dataframe(comparison_fn(results).set_index("part_number").transpose())
 
-                    st.write(f"**Certifications:** {r.get('certifications', 'N/A')}")
-                    st.write(f"**Source:** `{r.get('datasheet_source', 'N/A')}`")
-
-                    if st.button(f"Generate RFQ for {r.get('part_number')}", key=f"rfq_{i}"):
-                        st.session_state["rfq_part"] = r
-                        st.session_state["active_tab"] = "rfq"
-                        st.info("Part selected → switch to **RFQ Generator** tab")
-
-# ─── Tab 2: RAG Chatbot ────────────────────────────────────────────────────
-with tab2:
-    st.header("AI Product Assistant")
+with assistant_tab:
+    st.header("Grounded catalog assistant")
     st.caption(
-        "Ask product questions. All answers are grounded in Gravloc datasheets "
-        "— no hallucinated specs."
+        "Works without an API key. Model-backed answers, when enabled, remain limited to retrieved "
+        "catalog context."
     )
-
     if "chat_history" not in st.session_state:
-        st.session_state.chat_history = []
+        st.session_state["chat_history"] = []
+    for message in st.session_state["chat_history"]:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
 
-    for msg in st.session_state.chat_history:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-
-    if user_input := st.chat_input("Ask about Gravloc products..."):
-        st.session_state.chat_history.append({"role": "user", "content": user_input})
+    if user_input := st.chat_input("Ask about the catalog records..."):
+        st.session_state["chat_history"].append({"role": "user", "content": user_input})
         with st.chat_message("user"):
             st.markdown(user_input)
-
         with st.chat_message("assistant"):
-            with st.spinner("Thinking..."):
+            with st.spinner("Retrieving evidence..."):
                 answer = chatbot.chat(user_input)
             st.markdown(answer)
-            st.session_state.chat_history.append({"role": "assistant", "content": answer})
+        st.session_state["chat_history"].append({"role": "assistant", "content": answer})
 
-    if st.button("Clear chat"):
-        st.session_state.chat_history = []
+    if st.button("Clear assistant history"):
+        st.session_state["chat_history"] = []
         chatbot.reset()
         st.rerun()
 
-# ─── Tab 3: RFQ Generator ──────────────────────────────────────────────────
-with tab3:
-    st.header("RFQ Generator")
-    st.caption("Select a part and fill in your details to generate a prefilled RFQ PDF or email.")
+with rfq_tab:
+    st.header("Supplier-neutral RFQ draft")
+    st.caption(
+        "This creates an enquiry for quotation and evidence. It is not a purchase order and does "
+        "not confirm component suitability."
+    )
+    catalog = pd.read_csv(PARTS_CSV)
+    part_numbers = catalog["part_number"].dropna().astype(str).tolist()
+    selected_default = st.session_state.get("rfq_part_number")
+    default_index = part_numbers.index(selected_default) if selected_default in part_numbers else 0
+    selected_part_number = st.selectbox("Reference component", part_numbers, index=default_index)
+    selected_part = catalog[catalog["part_number"] == selected_part_number].iloc[0].to_dict()
 
-    col_left, col_right = st.columns([1, 1])
+    summary = {
+        key: ("Not provided" if pd.isna(value) else str(value))
+        for key, value in selected_part.items()
+        if key != "description"
+    }
+    st.json(summary, expanded=False)
+    st.error(
+        "Catalog values are unverified unless authoritative evidence says otherwise. The RFQ asks "
+        "the recipient to confirm them."
+    )
 
-    with col_left:
-        st.subheader("Product")
-        if PARTS_CSV.exists():
-            df = pd.read_csv(PARTS_CSV)
-            part_options = df["part_number"].dropna().tolist()
-            selected_pn = st.selectbox(
-                "Select part",
-                options=part_options,
-                index=0 if "rfq_part" not in st.session_state else (
-                    part_options.index(st.session_state["rfq_part"].get("part_number"))
-                    if st.session_state["rfq_part"].get("part_number") in part_options else 0
-                ),
-            )
-            part_row = df[df["part_number"] == selected_pn].iloc[0].to_dict()
-        else:
-            st.warning("No parts catalog found. Run pipeline first.")
-            part_row = {}
-
-        if part_row:
-            st.json(
-                {
-                    k: v for k, v in part_row.items()
-                    if k not in ("description", "datasheet_source") and v
-                },
-                expanded=False,
-            )
-            if str(part_row.get("product_type", "")).lower() in SAFETY_CRITICAL_TYPES:
-                st.error("⚠️ Safety-critical product — engineer verification required.")
-
-    with col_right:
-        st.subheader("Your Details")
-        name = st.text_input("Full Name")
-        company = st.text_input("Company")
+    requester_col, mission_col = st.columns(2)
+    with requester_col:
+        name = st.text_input("Full name")
+        company = st.text_input("Organisation")
         email = st.text_input("Email")
         phone = st.text_input("Phone")
-        machine_type = st.text_input("Machine / Application")
+    with mission_col:
+        mission_application = st.text_input("Mission / application")
         quantity = st.number_input("Quantity", min_value=1, value=1)
-        notes = st.text_area("Additional Notes")
+        notes = st.text_area("Requirements and questions")
 
-    if st.button("Generate RFQ", type="primary"):
-        if not name or not email:
+    if st.button("Generate RFQ package", type="primary"):
+        if not name.strip() or not email.strip():
             st.warning("Please provide at least your name and email.")
         else:
-            from src.rfq.generator import generate_rfq_pdf, generate_rfq_email
-            customer = {
-                "name": name, "company": company, "email": email,
-                "phone": phone, "machine_type": machine_type,
-                "quantity": quantity, "notes": notes,
+            from src.rfq.generator import generate_rfq_email, generate_rfq_pdf
+
+            requester = {
+                "name": name,
+                "company": company,
+                "email": email,
+                "phone": phone,
+                "mission_application": mission_application,
+                "quantity": quantity,
+                "notes": notes,
             }
-            pdf_path = generate_rfq_pdf(part_row, customer)
-            email_body = generate_rfq_email(part_row, customer)
-
-            st.success(f"RFQ generated!")
-
-            with open(pdf_path, "rb") as f:
-                st.download_button(
-                    "⬇️ Download RFQ PDF",
-                    data=f,
-                    file_name=pdf_path.name,
-                    mime="application/pdf",
-                )
-
-            with st.expander("Preview email draft"):
-                st.code(email_body, language="markdown")
+            pdf_path = generate_rfq_pdf(selected_part, requester)
+            email_draft = generate_rfq_email(selected_part, requester)
+            st.success("RFQ enquiry generated with verification requests.")
+            st.download_button(
+                "Download RFQ PDF",
+                data=pdf_path.read_bytes(),
+                file_name=pdf_path.name,
+                mime="application/pdf",
+            )
+            with st.expander("Preview email draft", expanded=True):
+                st.code(email_draft, language="text")
