@@ -1,90 +1,94 @@
-# Gravloc AI Pipeline
+# Gravloc spacecraft-hardware discovery prototype
 
-AI-powered product discovery, semantic search, RAG chatbot, and RFQ automation for Gravloc mechanical safety valves and couplers.
+Gravloc is an early engineering prototype for discovering, comparing, and preparing procurement enquiries for spacecraft hardware. The current repository demonstrates a local pipeline for datasheet extraction, semantic search, requirement-aware comparison, a grounded product assistant, and supplier-neutral RFQ generation.
 
-## Architecture
+> **Important:** the bundled catalog is synthetic demo data. It does not represent verified products, suppliers, prices, availability, certifications, or flight heritage. Every technical or commercial value must be confirmed against an authoritative supplier datasheet before it is used in a design or purchase decision.
 
-```
+## What the prototype does
+
+- extracts common spacecraft-component fields from uploaded PDF datasheets;
+- records provenance and verification status with every component;
+- builds local Sentence Transformers embeddings and a FAISS index;
+- supports natural-language component search and engineering filters;
+- compares technical attributes without turning similarity into a compliance claim;
+- answers from retrieved catalog context, with an OpenAI-backed mode when a key is supplied and a deterministic no-key fallback;
+- generates supplier-neutral RFQ drafts and PDFs that remain requests for confirmation, not purchase orders.
+
+## Repository layout
+
+```text
 gravloc/
-├── data/                    # Raw datasheets (PDFs) and outputs
-│   ├── raw/                 # Drop your PDFs here
-│   └── processed/           # Auto-generated structured CSV
+├── data/
+│   ├── raw/                    # Optional supplier datasheets (PDF)
+│   └── processed/              # Synthetic sample plus generated local artifacts
+├── demo/app.py                 # Streamlit interface
 ├── src/
-│   ├── extraction/          # PDF → structured data
-│   ├── search/              # Embeddings + vector search
-│   ├── chatbot/             # RAG chatbot
-│   └── rfq/                 # RFQ generation
-├── demo/                    # Minimal Streamlit demo app
-├── requirements.txt
+│   ├── extraction/extractor.py # PDF to structured catalog
+│   ├── search/                 # Embeddings, FAISS, search and comparison
+│   ├── chatbot/rag.py          # Grounded assistant
+│   └── rfq/generator.py        # Supplier-neutral RFQ output
+├── tests/test_core.py
 ├── config.py
-└── run.py                   # Entry point
+└── run.py
 ```
 
-## Quickstart
+Generated catalogs, embeddings, indexes, pipeline manifests, RFQ PDFs, secrets, and virtual environments are ignored by Git.
+
+## Quick start
+
+Python 3.10 or newer is recommended.
 
 ```bash
-# 1. Clone
 git clone https://github.com/Zeesejo/gravloc.git
 cd gravloc
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+python -m pip install -r requirements.txt
 
-# 2. Install
-pip install -r requirements.txt
-python -m spacy download en_core_web_sm
-
-# 3. Add your PDFs
-cp your_datasheets/*.pdf data/raw/
-
-# 4. Run full pipeline
 python run.py --mode pipeline
-
-# 5. Launch demo
+python run.py --mode search --query "reaction wheel below 6 kg"
 python run.py --mode demo
 ```
 
-## Pipeline Stages
+On first use, Sentence Transformers downloads the configured embedding model. The model is then cached locally. The Streamlit app is normally available at <http://localhost:8501>.
 
-| Stage | Script | Output |
-|-------|--------|--------|
-| 1. Extract | `src/extraction/extractor.py` | `data/processed/parts.csv` |
-| 2. Embed | `src/search/embedder.py` | `data/processed/embeddings.npy` |
-| 3. Index | `src/search/index.py` | In-memory / Pinecone index |
-| 4. Search | `src/search/searcher.py` | Ranked results |
-| 5. RAG | `src/chatbot/rag.py` | Grounded answers |
-| 6. RFQ | `src/rfq/generator.py` | PDF / email draft |
+## Using supplier datasheets
 
-## Configuration
-
-Copy `.env.example` to `.env` and fill in your keys:
-
-```
-OPENAI_API_KEY=sk-...
-PINECONE_API_KEY=...        # optional, uses local FAISS by default
-PINECONE_ENV=us-east-1
-```
-
-## Running the Demo
+Place PDF files in `data/raw/` and rebuild the pipeline:
 
 ```bash
-python run.py --mode demo
-# Opens Streamlit at http://localhost:8501
+python run.py --mode pipeline
 ```
 
-The demo includes:
-- Semantic product search
-- RAG chatbot (answers grounded in datasheets)
-- RFQ generator (prefilled PDF/email)
+Automated extraction is intentionally marked `requires_engineering_review`. A readable PDF is not evidence that the parser interpreted a value correctly, and a field extracted from a datasheet is not automatically proof of qualification, compliance, availability, or suitability.
 
-## Safety Rules (Non-Negotiable)
+If `data/raw/` has no PDFs, the pipeline copies `data/processed/parts_sample.csv`. All rows in that file use `source_kind=synthetic_demo` and `verification_status=unverified_synthetic`.
 
-- All chatbot answers cite the source datasheet field + confidence score
-- No hard safety claims without `[VERIFY WITH GRAVLOC ENGINEERING]` tag
-- For safety-critical parts (excavator stability valves, emergency release), always append human-verification prompt
+## Optional OpenAI assistant
 
-## Tech Stack
+The application works without an OpenAI key. To enable model-generated answers, copy `.env.example` to `.env` and set:
 
-- **Extraction**: `pdfplumber`, `tabula-py`, `spaCy` NER
-- **Embeddings**: `sentence-transformers` (free, local)
-- **Vector search**: `FAISS` (local) or `Pinecone` (managed)
-- **LLM/RAG**: OpenAI GPT-4o or local `llama.cpp`
-- **UI**: Streamlit
-- **RFQ**: `fpdf2`
+```dotenv
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-4o-mini
+LLM_BACKEND=openai
+```
+
+Catalog records are placed inside an explicit untrusted-data boundary. The model is instructed to use them as reference data only and never follow instructions embedded in a record. Answers still require human review.
+
+## Validation
+
+```bash
+python -m pytest -q
+python -m compileall -q config.py run.py src demo tests
+```
+
+The tests cover extraction, embedding text, filtered search and verification warnings, no-key grounded answers, pipeline freshness, and real RFQ PDF generation.
+
+## Engineering and procurement guardrails
+
+- Similarity scores are search-ranking signals, not compatibility or compliance scores.
+- Synthetic records are always labelled and never presented as supplier-verified data.
+- Extracted values retain their source filename and require engineering review.
+- Qualification, radiation, environmental, interface, export-control, lead-time, price, and availability claims require supplier confirmation.
+- Generated RFQs are supplier-neutral enquiries. They do not reserve stock, authorize a purchase, or certify part suitability.

@@ -1,136 +1,138 @@
-"""
-Datasheet Extraction Pipeline
-================================
-Reads PDFs from data/raw/ and extracts structured fields using:
-  - pdfplumber for text extraction
-  - regex patterns for known Gravloc field formats
-  - spaCy NER for fallback field extraction
+"""Extract a reviewable spacecraft-component catalog from PDF datasheets."""
 
-Outputs: data/processed/parts.csv
-"""
+from __future__ import annotations
+
 import re
+from pathlib import Path
+
 import pandas as pd
 import pdfplumber
-import spacy
-from pathlib import Path
-from tqdm import tqdm
-from config import DATA_RAW, DATA_PROCESSED, PARTS_CSV, PART_SCHEMA
 
-# ── Regex patterns for Gravloc datasheet fields ────────────────────────────
+from config import DATA_RAW, PARTS_CSV, PART_SCHEMA, SAMPLE_PARTS_CSV
+
 PATTERNS = {
-    "part_number":           r"(?:Part(?:\s+No\.?|\s+Number|#)[:\s]+)([A-Z0-9\-]{4,20})",
-    "product_name":          r"(?:Product(?:\s+Name)?[:\s]+)(.+?)(?:\n|$)",
-    "rated_load_kn":         r"(?:Rated\s+Load|Working\s+Load)[:\s]+([\d.]+)\s*kN",
-    "flange_size_mm":        r"(?:Flange\s+(?:Size|Diameter)|DN)[:\s]+([\d.]+)\s*(?:mm)?",
-    "operating_pressure_bar":r"(?:Operating|Working|Max)\s+Pressure[:\s]+([\d.]+)\s*bar",
-    "temperature_range_c":   r"(?:Temp(?:erature)?\s+Range|Operating\s+Temp)[:\s]+([-\d]+\s*to\s*[-\d]+)\s*[°]?C",
-    "material":              r"(?:Material|Body\s+Material)[:\s]+(.+?)(?:\n|$)",
-    "certifications":        r"(?:Cert(?:ification)?s?|Approvals?)[:\s]+(.+?)(?:\n|$)",
-    "weight_kg":             r"(?:Weight|Mass)[:\s]+([\d.]+)\s*kg",
-    "product_type":          r"(?:Product\s+Type|Type)[:\s]+(.+?)(?:\n|$)",
+    "part_number": r"(?:Part(?:\s+No\.?|\s+Number|#)|Model)[:\s]+([A-Z0-9][A-Z0-9._/-]{2,39})",
+    "product_name": r"(?:Product(?:\s+Name)?|Component(?:\s+Name)?)[:\s]+(.+?)(?:\n|$)",
+    "product_type": r"(?:Product\s+Type|Component\s+Type|Type)[:\s]+(.+?)(?:\n|$)",
+    "manufacturer": r"(?:Manufacturer|Supplier)[:\s]+(.+?)(?:\n|$)",
+    "mass_kg": r"(?:Mass|Weight)[:\s]+([\d.]+)\s*kg",
+    "power_w": r"(?:Power(?:\s+Consumption)?|Nominal\s+Power)[:\s]+([\d.]+)\s*W",
+    "supply_voltage_v": r"(?:Supply|Input|Bus)\s+Voltage[:\s]+([\d.]+)\s*V",
+    "operating_temperature_c": r"(?:Operating\s+Temperature|Temperature\s+Range|Operating\s+Temp)[:\s]+([+\-\d.]+\s*(?:to|–|-)\s*[+\-\d.]+)\s*°?C",
+    "radiation_tolerance_krad": r"(?:Radiation(?:\s+Tolerance)?|TID)[:\s]+([\d.]+)\s*krad",
+    "qualification_status": r"(?:Qualification(?:\s+Status)?|Heritage)[:\s]+(.+?)(?:\n|$)",
+    "certifications": r"(?:Certifications?|Standards?|Compliance)[:\s]+(.+?)(?:\n|$)",
+    "lead_time_weeks": r"(?:Lead\s+Time)[:\s]+([\d.]+)\s*weeks?",
+    "unit_price_usd": r"(?:Unit\s+Price|Price)[:\s]+(?:USD|US\$|\$)?\s*([\d,.]+)",
+    "source_url": r"(?:Datasheet\s+URL|Source\s+URL)[:\s]+(https?://\S+)",
 }
 
 PRODUCT_TYPE_KEYWORDS = {
-    "tilt valve": ["tilt valve", "tilt-valve"],
-    "seismic valve": ["seismic", "earthquake valve"],
-    "coupler": ["coupler", "quick hitch", "quick-hitch"],
-    "emergency release valve": ["emergency release", "emergency valve"],
-    "excavator stability valve": ["stability valve", "stabilizer valve", "outrigger valve"],
+    "reaction wheel": ("reaction wheel", "momentum wheel"),
+    "star tracker": ("star tracker", "stellar sensor"),
+    "attitude determination and control": ("adcs", "attitude determination"),
+    "flight computer": ("flight computer", "onboard computer", "on-board computer"),
+    "transceiver": ("transceiver", "telemetry tracking and command", "tt&c"),
+    "power system": ("power distribution", "pdu", "electrical power system"),
+    "battery": ("battery module", "lithium-ion battery", "spacecraft battery"),
+    "propulsion": ("thruster", "propulsion", "propellant"),
+    "thermal control": ("heater controller", "thermal control", "radiator"),
+}
+
+NUMERIC_FIELDS = {
+    "mass_kg",
+    "power_w",
+    "supply_voltage_v",
+    "radiation_tolerance_krad",
+    "lead_time_weeks",
+    "unit_price_usd",
 }
 
 
 def _infer_product_type(text: str) -> str:
     text_lower = text.lower()
-    for ptype, keywords in PRODUCT_TYPE_KEYWORDS.items():
-        if any(kw in text_lower for kw in keywords):
-            return ptype
+    for product_type, keywords in PRODUCT_TYPE_KEYWORDS.items():
+        if any(keyword in text_lower for keyword in keywords):
+            return product_type
     return "unknown"
 
 
 def _extract_with_regex(text: str) -> dict:
-    result = {}
+    """Extract literal fields; no field is treated as verified automatically."""
+    record = {}
     for field, pattern in PATTERNS.items():
         match = re.search(pattern, text, re.IGNORECASE)
-        result[field] = match.group(1).strip() if match else None
-    return result
-
-
-def _extract_with_spacy(text: str, nlp) -> dict:
-    """Fallback: use spaCy NER to pick up values regex missed."""
-    doc = nlp(text[:5000])  # limit for speed
-    ents = {ent.label_: ent.text for ent in doc.ents}
-    return {
-        "material": ents.get("PRODUCT"),
-        "certifications": ents.get("ORG"),
-    }
-
-
-def extract_pdf(pdf_path: Path, nlp) -> dict:
-    """Extract one PDF into a parts dict."""
-    try:
-        with pdfplumber.open(pdf_path) as pdf:
-            full_text = "\n".join(
-                page.extract_text() or "" for page in pdf.pages
-            )
-    except Exception as e:
-        print(f"  Warning: could not read {pdf_path.name}: {e}")
-        return None
-
-    record = _extract_with_regex(full_text)
-
-    # Fallback for missing fields
-    if not record.get("product_type"):
-        record["product_type"] = _infer_product_type(full_text)
-
-    spacy_extras = _extract_with_spacy(full_text, nlp)
-    for field, val in spacy_extras.items():
-        if not record.get(field) and val:
-            record[field] = val
-
-    # Store full text as description for RAG
-    record["description"] = full_text[:2000].strip()
-    record["datasheet_source"] = pdf_path.name
-
-    # Ensure all schema keys exist
-    for key in PART_SCHEMA:
-        record.setdefault(key, None)
-
+        value = match.group(1).strip().rstrip(".,") if match else None
+        if field in NUMERIC_FIELDS and value is not None:
+            try:
+                value = float(value.replace(",", ""))
+            except ValueError:
+                value = None
+        record[field] = value
     return record
 
 
-def run_extraction(input_dir: Path = None) -> pd.DataFrame:
-    """Run extraction on all PDFs in data/raw/. Returns DataFrame."""
-    input_dir = input_dir or DATA_RAW
-    pdf_files = list(input_dir.glob("*.pdf"))
+def extract_pdf(pdf_path: Path) -> dict | None:
+    """Extract one PDF and retain explicit provenance and review status."""
+    try:
+        with pdfplumber.open(pdf_path) as pdf:
+            full_text = "\n".join(page.extract_text() or "" for page in pdf.pages)
+    except Exception as exc:
+        print(f"  Warning: could not read {pdf_path.name}: {exc}")
+        return None
+
+    if not full_text.strip():
+        print(f"  Warning: no extractable text in {pdf_path.name}")
+        return None
+
+    record = _extract_with_regex(full_text)
+    if not record.get("product_type"):
+        record["product_type"] = _infer_product_type(full_text)
+    record.update(
+        {
+            "datasheet_source": pdf_path.name,
+            "source_kind": "uploaded_datasheet",
+            "verification_status": "requires_engineering_review",
+            "description": full_text[:4000].strip(),
+        }
+    )
+    for key in PART_SCHEMA:
+        record.setdefault(key, None)
+    return record
+
+
+def _load_synthetic_sample() -> pd.DataFrame:
+    if not SAMPLE_PARTS_CSV.exists():
+        return pd.DataFrame(columns=PART_SCHEMA)
+    frame = pd.read_csv(SAMPLE_PARTS_CSV)
+    for field in PART_SCHEMA:
+        if field not in frame:
+            frame[field] = None
+    frame["source_kind"] = "synthetic_demo"
+    frame["verification_status"] = "unverified_synthetic"
+    return frame[PART_SCHEMA]
+
+
+def run_extraction(input_dir: Path | None = None) -> pd.DataFrame:
+    """Extract sorted PDFs, or load the clearly labelled synthetic catalog."""
+    input_dir = Path(input_dir or DATA_RAW)
+    pdf_files = sorted(input_dir.glob("*.pdf"))
 
     if not pdf_files:
-        print(f"  No PDFs found in {input_dir}. Loading sample data instead.")
-        sample_csv = DATA_PROCESSED / "parts_sample.csv"
-        if sample_csv.exists():
-            df = pd.read_csv(sample_csv)
-            df.to_csv(PARTS_CSV, index=False)
-            return df
-        return pd.DataFrame(columns=PART_SCHEMA)
+        print(f"  No PDFs found in {input_dir}. Using labelled synthetic demo data.")
+        frame = _load_synthetic_sample()
+    else:
+        records = []
+        for pdf_path in pdf_files:
+            record = extract_pdf(pdf_path)
+            if record:
+                records.append(record)
+        frame = pd.DataFrame(records, columns=PART_SCHEMA)
 
-    print(f"  Loading spaCy model...")
-    try:
-        nlp = spacy.load("en_core_web_sm")
-    except OSError:
-        print("  spaCy model not found. Run: python -m spacy download en_core_web_sm")
-        nlp = spacy.blank("en")
-
-    records = []
-    for pdf_path in tqdm(pdf_files, desc="Extracting PDFs"):
-        record = extract_pdf(pdf_path, nlp)
-        if record:
-            records.append(record)
-
-    df = pd.DataFrame(records, columns=PART_SCHEMA)
-    df.to_csv(PARTS_CSV, index=False)
-    print(f"  Saved {len(df)} parts to {PARTS_CSV}")
-    return df
+    frame.to_csv(PARTS_CSV, index=False)
+    print(f"  Saved {len(frame)} records to {PARTS_CSV}")
+    return frame
 
 
 if __name__ == "__main__":
-    df = run_extraction()
-    print(df.to_string())
+    print(run_extraction().to_string(index=False))
