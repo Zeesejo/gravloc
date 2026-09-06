@@ -10,9 +10,9 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from config import PARTS_CSV, pipeline_is_current, write_pipeline_manifest
+from config import LLM_BACKEND, PARTS_CSV, pipeline_is_current, write_pipeline_manifest
 
-st.set_page_config(page_title="Gravloc Space Hardware", page_icon="🛰️", layout="wide")
+st.set_page_config(page_title="Gravloc Space Hardware", layout="wide")
 
 
 @st.cache_resource
@@ -30,9 +30,9 @@ def load_pipeline():
             raise RuntimeError("No component records are available.")
         embeddings = build_embeddings(frame)
         index = build_index(embeddings)
-        if index.ntotal != len(frame):
-            raise RuntimeError("Index and catalog row counts differ.")
-        write_pipeline_manifest(len(frame))
+        if index.ntotal != len(embeddings):
+            raise RuntimeError("Index and chunk embedding row counts differ.")
+        write_pipeline_manifest(len(frame), len(embeddings))
         reset_cache()
 
     from src.chatbot.rag import GravlocChatbot
@@ -41,24 +41,29 @@ def load_pipeline():
     return search, build_comparison, GravlocChatbot()
 
 
-st.sidebar.title("🛰️ Gravloc")
+st.sidebar.title("Gravloc")
 st.sidebar.markdown(
     "Spacecraft-hardware discovery, engineering comparison, and procurement-enquiry prototype."
 )
 st.sidebar.warning(
-    "The bundled catalog is synthetic demo data. Similarity is not compliance, and every "
-    "technical or commercial value requires verification."
+    "Retrieval is not compliance. Extracted technical and commercial values require "
+    "verification against the cited datasheet page and supplier."
 )
 
 try:
     search_fn, comparison_fn, chatbot = load_pipeline()
-    st.sidebar.success("Local pipeline ready")
+    ready_catalog = pd.read_csv(PARTS_CSV)
+    real_count = int(ready_catalog["source_kind"].eq("uploaded_datasheet").sum())
+    st.sidebar.success(
+        f"Local pipeline ready: {len(ready_catalog)} records ({real_count} datasheets)"
+    )
+    st.sidebar.caption(f"Assistant backend: {LLM_BACKEND}")
 except Exception as exc:
     st.sidebar.error(f"Pipeline error: {exc}")
     st.stop()
 
 search_tab, assistant_tab, rfq_tab = st.tabs(
-    ["🔎 Search & compare", "🤖 Grounded assistant", "📋 RFQ draft"]
+    ["Search & compare", "Grounded assistant", "RFQ draft"]
 )
 
 with search_tab:
@@ -73,7 +78,7 @@ with search_tab:
         key="search_query",
     )
 
-    filter_col1, filter_col2, filter_col3, filter_col4 = st.columns(4)
+    filter_col1, filter_col2, filter_col3 = st.columns(3)
     with filter_col1:
         catalog_for_filters = pd.read_csv(PARTS_CSV)
         product_types = ["All"] + sorted(
@@ -83,11 +88,19 @@ with search_tab:
     with filter_col2:
         max_mass = st.number_input("Maximum mass (kg)", min_value=0.0, value=0.0, step=0.5)
     with filter_col3:
-        max_power = st.number_input("Maximum power (W)", min_value=0.0, value=0.0, step=5.0)
+        frequency = st.number_input(
+            "Required frequency (GHz)", min_value=0.0, value=0.0, step=0.1
+        )
+
+    filter_col4, filter_col5, filter_col6 = st.columns(3)
     with filter_col4:
+        max_power = st.number_input("Maximum power (W)", min_value=0.0, value=0.0, step=5.0)
+    with filter_col5:
         min_radiation = st.number_input(
             "Minimum radiation (krad)", min_value=0.0, value=0.0, step=5.0
         )
+    with filter_col6:
+        min_gain = st.number_input("Minimum gain (dBi)", min_value=0.0, value=0.0, step=0.5)
 
     top_k = st.slider("Results", min_value=1, max_value=8, value=5)
     if query.strip():
@@ -96,6 +109,8 @@ with search_tab:
             "max_mass_kg": max_mass or None,
             "max_power_w": max_power or None,
             "min_radiation_krad": min_radiation or None,
+            "frequency_ghz": frequency or None,
+            "min_gain_dbi": min_gain or None,
         }
         with st.spinner("Searching local catalog..."):
             results = search_fn(query, top_k=top_k, filters=filters)
@@ -105,21 +120,22 @@ with search_tab:
             st.warning("No record passed the current semantic query and filters.")
         else:
             for position, result in enumerate(results, 1):
+                identifier = result.get("part_number") or result.get("catalog_id")
                 title = (
                     f"{position}. {result.get('product_name') or 'Unnamed component'} "
-                    f"[{result.get('part_number') or 'no part number'}] - similarity "
+                    f"[{identifier or 'unidentified'}] - similarity "
                     f"{result['score']:.3f}"
                 )
                 with st.expander(title, expanded=position == 1):
                     st.error(result["match_status"])
                     metric1, metric2, metric3 = st.columns(3)
-                    metric1.metric("Mass", f"{result.get('mass_kg') or 'N/A'} kg")
-                    power_value = result.get("power_w")
-                    metric2.metric("Power", f"{power_value if power_value is not None else 'N/A'} W")
-                    metric3.metric(
-                        "Radiation",
-                        f"{result.get('radiation_tolerance_krad') or 'N/A'} krad",
+                    metric1.metric(
+                        "Frequency",
+                        f"{result.get('frequency_min_ghz') or 'N/A'} - "
+                        f"{result.get('frequency_max_ghz') or 'N/A'} GHz",
                     )
+                    metric2.metric("Gain", f"{result.get('gain_dbi') or 'N/A'} dBi")
+                    metric3.metric("Polarization", result.get("polarization") or "N/A")
                     st.write(f"**Type:** {result.get('product_type') or 'Not provided'}")
                     st.write(f"**Manufacturer:** {result.get('manufacturer') or 'Not provided'}")
                     st.write(
@@ -127,20 +143,22 @@ with search_tab:
                     )
                     st.write(
                         f"**Source:** `{result.get('datasheet_source') or 'Not provided'}` "
+                        f"page {result.get('matched_page') or 'not identified'} "
                         f"({result.get('source_kind') or 'unknown source kind'})"
                     )
+                    st.caption(result.get("matched_excerpt") or "No matched excerpt available.")
                     if st.button(
-                        f"Use {result.get('part_number')} in RFQ",
+                        f"Use {identifier or 'component'} in RFQ",
                         key=f"choose_rfq_{position}",
                     ):
-                        st.session_state["rfq_part_number"] = result.get("part_number")
+                        st.session_state["rfq_part_number"] = identifier
                         st.info("Selected. Open the RFQ draft tab to continue.")
 
             st.subheader("Comparison")
             st.caption(
                 "Values are displayed side by side; the table does not declare a compliant winner."
             )
-            st.dataframe(comparison_fn(results).set_index("part_number").transpose())
+            st.dataframe(comparison_fn(results).set_index("catalog_id").transpose())
 
 with assistant_tab:
     st.header("Grounded catalog assistant")
@@ -176,11 +194,12 @@ with rfq_tab:
         "not confirm component suitability."
     )
     catalog = pd.read_csv(PARTS_CSV)
-    part_numbers = catalog["part_number"].dropna().astype(str).tolist()
+    catalog["display_id"] = catalog["part_number"].fillna(catalog["catalog_id"]).astype(str)
+    part_numbers = catalog["display_id"].tolist()
     selected_default = st.session_state.get("rfq_part_number")
     default_index = part_numbers.index(selected_default) if selected_default in part_numbers else 0
     selected_part_number = st.selectbox("Reference component", part_numbers, index=default_index)
-    selected_part = catalog[catalog["part_number"] == selected_part_number].iloc[0].to_dict()
+    selected_part = catalog[catalog["display_id"] == selected_part_number].iloc[0].to_dict()
 
     summary = {
         key: ("Not provided" if pd.isna(value) else str(value))

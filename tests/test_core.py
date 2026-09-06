@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -25,6 +27,32 @@ This flight computer is intended for spacecraft command and data handling.
     assert _infer_product_type(text) == "flight computer"
 
 
+def test_extractor_normalizes_antenna_units_and_specs():
+    from src.extraction.extractor import _extract_with_regex, _infer_product_type
+
+    text = """Product Name: Compact X-Band Patch Antenna
+Mass: 475 g
+Frequency Range: 8.025 to 8.4 GHz
+Peak Gain: 8.5 dBi
+Polarization: RHCP
+Input Impedance: 50 Ohm
+VSWR: < 1.5:1
+Connector: SMA female
+Dimensions: 82 x 82 x 14 mm
+"""
+    record = _extract_with_regex(text)
+    assert record["mass_kg"] == 0.475
+    assert record["frequency_min_ghz"] == 8.025
+    assert record["frequency_max_ghz"] == 8.4
+    assert record["gain_dbi"] == 8.5
+    assert record["polarization"] == "RHCP"
+    assert record["impedance_ohm"] == 50.0
+    assert record["vswr_max"] == 1.5
+    assert record["connector"] == "SMA female"
+    assert record["dimensions_mm"] == "82 x 82 x 14 mm"
+    assert _infer_product_type(text) == "patch antenna"
+
+
 def test_embedding_text_uses_labels_and_omits_nan():
     from src.search.embedder import build_text_for_embedding
 
@@ -41,6 +69,27 @@ def test_embedding_text_uses_labels_and_omits_nan():
     assert "component type: star tracker" in text
     assert "mass kg: 2.1" in text
     assert "nan" not in text.lower()
+
+
+def test_chunks_retain_page_provenance():
+    from src.search.embedder import build_chunks
+
+    frame = pd.DataFrame(
+        [
+            {
+                "catalog_id": "DOC-1",
+                "product_name": "X-Band Antenna",
+                "product_type": "patch antenna",
+                "datasheet_source": "x-band.pdf",
+                "description": "Fallback",
+                "content": "[Page 1]\nFrequency 8.0 GHz\n\n[Page 2]\nGain 9 dBi",
+            }
+        ]
+    )
+    chunks = build_chunks(frame)
+    assert [chunk["page"] for chunk in chunks] == [1, 2]
+    assert all(chunk["catalog_row"] == 0 for chunk in chunks)
+    assert "Gain 9 dBi" in chunks[1]["text"]
 
 
 def test_search_applies_filters_and_preserves_verification_warning(monkeypatch):
@@ -136,18 +185,90 @@ def test_pipeline_manifest_rejects_changed_source(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "PARTS_CSV", processed_dir / "parts.csv")
     monkeypatch.setattr(config, "EMBEDDINGS_NPY", processed_dir / "embeddings.npy")
     monkeypatch.setattr(config, "FAISS_INDEX", processed_dir / "faiss.index")
+    monkeypatch.setattr(config, "CHUNKS_JSONL", processed_dir / "chunks.jsonl")
     monkeypatch.setattr(config, "PIPELINE_MANIFEST", processed_dir / "pipeline_manifest.json")
 
     config.PARTS_CSV.write_text("part_number\nDEMO-1\n", encoding="utf-8")
     config.EMBEDDINGS_NPY.write_bytes(b"embeddings")
     config.FAISS_INDEX.write_bytes(b"index")
-    config.write_pipeline_manifest(1)
+    config.CHUNKS_JSONL.write_text('{"catalog_row": 0}\n', encoding="utf-8")
+    config.write_pipeline_manifest(1, 1)
     assert config.pipeline_is_current() is True
 
     sample.write_text("part_number\nDEMO-2\n", encoding="utf-8")
     assert config.pipeline_is_current() is False
     manifest = json.loads(config.PIPELINE_MANIFEST.read_text(encoding="utf-8"))
     assert manifest["schema_version"] == config.PIPELINE_SCHEMA_VERSION
+
+
+def test_drive_sync_manifest_validates_expected_count(monkeypatch, tmp_path):
+    from src.ingestion import drive
+
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    (raw_dir / "one.pdf").write_bytes(b"%PDF-1.4\n")
+    fake_gdown = SimpleNamespace(download_folder=lambda **kwargs: [str(raw_dir / "one.pdf")])
+    monkeypatch.setitem(sys.modules, "gdown", fake_gdown)
+    monkeypatch.setattr(drive, "DRIVE_SYNC_MANIFEST", tmp_path / "sync.json")
+
+    result = drive.sync_google_drive_folder(
+        "https://drive.google.com/drive/folders/public", raw_dir, expected_count=1
+    )
+    assert result["pdf_count"] == 1
+    assert result["invalid_files"] == []
+
+
+def test_drive_index_sync_downloads_and_validates_file_types(monkeypatch, tmp_path):
+    from src.ingestion import drive
+
+    class FakeResponse:
+        def __init__(self, content):
+            self.content = content
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size):
+            assert chunk_size > 0
+            yield self.content
+
+    payloads = {
+        "pdf-id": b"%PDF-1.7\n",
+        "png-id": b"\x89PNG\r\n\x1a\n",
+    }
+    fake_requests = SimpleNamespace(
+        get=lambda url, **_kwargs: FakeResponse(
+            payloads[next(file_id for file_id in payloads if f"id={file_id}" in url)]
+        )
+    )
+    monkeypatch.setattr(drive, "_download_dependencies", lambda: (None, fake_requests))
+    monkeypatch.setattr(drive, "DRIVE_SYNC_MANIFEST", tmp_path / "sync.json")
+
+    index_path = tmp_path / "index.json"
+    index_path.write_text(
+        json.dumps(
+            {
+                "folder_url": "https://drive.google.com/drive/folders/public",
+                "files": [
+                    {"id": "pdf-id", "name": "one.pdf"},
+                    {"id": "png-id", "name": "preview.png"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = drive.sync_google_drive_index(index_path, tmp_path / "raw", expected_count=2)
+    assert result["downloaded_count"] == 2
+    assert result["pdf_count"] == 1
+    assert result["image_count"] == 1
+    assert result["failures"] == []
 
 
 def test_rfq_pdf_generation_and_supplier_neutral_email(tmp_path):

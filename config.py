@@ -23,6 +23,11 @@ PARTS_CSV = DATA_PROCESSED / "parts.csv"
 EMBEDDINGS_NPY = DATA_PROCESSED / "embeddings.npy"
 FAISS_INDEX = DATA_PROCESSED / "faiss.index"
 PIPELINE_MANIFEST = DATA_PROCESSED / "pipeline_manifest.json"
+CHUNKS_JSONL = DATA_PROCESSED / "chunks.jsonl"
+DRIVE_SYNC_MANIFEST = DATA_PROCESSED / "drive_sync_manifest.json"
+DRIVE_FILE_INDEX = DATA_PROCESSED / "drive_file_index.json"
+EXTRACTION_REPORT = DATA_PROCESSED / "extraction_report.json"
+CORPUS_AUDIT = DATA_PROCESSED / "corpus_audit.json"
 MODEL_CACHE_DIR = Path(
     os.getenv("GRAVLOC_MODEL_CACHE") or DATA_PROCESSED / "model_cache"
 ).expanduser()
@@ -30,14 +35,22 @@ MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("HF_HOME", str(MODEL_CACHE_DIR))
 os.environ.setdefault("HF_HUB_CACHE", str(MODEL_CACHE_DIR / "hub"))
 os.environ.setdefault("HF_XET_CACHE", str(MODEL_CACHE_DIR / "xet"))
-PIPELINE_SCHEMA_VERSION = 2
+PIPELINE_SCHEMA_VERSION = 3
 
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2").strip()
-LLM_BACKEND = os.getenv("LLM_BACKEND", "openai").strip().lower()
+EMBEDDING_MODEL = os.getenv(
+    "EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5"
+).strip()
+LLM_BACKEND = os.getenv("LLM_BACKEND", "ollama").strip().lower()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b").strip()
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "90"))
+RETRIEVAL_CHUNK_CHARS = int(os.getenv("RETRIEVAL_CHUNK_CHARS", "1400"))
+RETRIEVAL_CHUNK_OVERLAP = int(os.getenv("RETRIEVAL_CHUNK_OVERLAP", "220"))
 
 PART_SCHEMA = [
+    "catalog_id",
     "part_number",
     "product_name",
     "product_type",
@@ -51,11 +64,28 @@ PART_SCHEMA = [
     "certifications",
     "lead_time_weeks",
     "unit_price_usd",
+    "frequency_min_ghz",
+    "frequency_max_ghz",
+    "gain_dbi",
+    "polarization",
+    "impedance_ohm",
+    "vswr_max",
+    "connector",
+    "dimensions_mm",
     "datasheet_source",
     "source_url",
     "source_kind",
     "verification_status",
+    "page_count",
+    "text_page_count",
+    "table_count",
+    "image_count",
+    "source_sha256",
+    "duplicate_sources",
+    "field_sources_json",
+    "extraction_warnings",
     "description",
+    "content",
 ]
 
 ENGINEERING_REVIEW_TYPES = {
@@ -94,7 +124,13 @@ def catalog_fingerprint() -> str:
 
 def pipeline_is_current() -> bool:
     """Reject missing or stale generated catalogs, embeddings, and indexes."""
-    required = (PARTS_CSV, EMBEDDINGS_NPY, FAISS_INDEX, PIPELINE_MANIFEST)
+    required = (
+        PARTS_CSV,
+        CHUNKS_JSONL,
+        EMBEDDINGS_NPY,
+        FAISS_INDEX,
+        PIPELINE_MANIFEST,
+    )
     if not all(path.exists() for path in required):
         return False
     try:
@@ -107,18 +143,25 @@ def pipeline_is_current() -> bool:
         and manifest.get("embedding_model") == EMBEDDING_MODEL
         and isinstance(manifest.get("row_count"), int)
         and manifest["row_count"] > 0
+        and isinstance(manifest.get("chunk_count"), int)
+        and manifest["chunk_count"] >= manifest["row_count"]
     )
 
 
-def write_pipeline_manifest(row_count: int) -> dict[str, Any]:
+def write_pipeline_manifest(row_count: int, chunk_count: int | None = None) -> dict[str, Any]:
     """Record the inputs used only after the complete pipeline succeeds."""
     if row_count <= 0:
         raise ValueError("Cannot mark an empty catalog as pipeline-ready.")
+    if chunk_count is None:
+        chunk_count = row_count
+    if chunk_count < row_count:
+        raise ValueError("Chunk count cannot be smaller than catalog row count.")
     manifest: dict[str, Any] = {
         "schema_version": PIPELINE_SCHEMA_VERSION,
         "source_fingerprint": catalog_fingerprint(),
         "embedding_model": EMBEDDING_MODEL,
         "row_count": int(row_count),
+        "chunk_count": int(chunk_count),
     }
     PIPELINE_MANIFEST.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",

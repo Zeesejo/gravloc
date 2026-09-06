@@ -15,12 +15,19 @@ env/
 .env
 
 # Data (generated - regenerate with pipeline)
+data/raw/*
+!data/raw/.gitkeep
 data/processed/parts.csv
+data/processed/chunks.jsonl
 data/processed/embeddings.npy
 data/processed/faiss.index
 data/processed/pipeline_manifest.json
+data/processed/drive_sync_manifest.json
+data/processed/extraction_report.json
+data/processed/corpus_audit.json
 data/processed/model_cache/
 data/rfq_output/
+tmp/
 
 # IDE
 .vscode/
