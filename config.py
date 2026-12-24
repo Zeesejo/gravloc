@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("HF_HOME", str(MODEL_CACHE_DIR))
 os.environ.setdefault("HF_HUB_CACHE", str(MODEL_CACHE_DIR / "hub"))
 os.environ.setdefault("HF_XET_CACHE", str(MODEL_CACHE_DIR / "xet"))
-PIPELINE_SCHEMA_VERSION = 2
+PIPELINE_SCHEMA_VERSION = 3
 
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2").strip()
 LLM_BACKEND = os.getenv("LLM_BACKEND", "openai").strip().lower()
@@ -92,36 +93,67 @@ def catalog_fingerprint() -> str:
     return digest.hexdigest()
 
 
+def _artifact_fingerprints() -> dict[str, str]:
+    """Hash the exact set of generated files; missing or empty files fail."""
+    fingerprints = {}
+    for name, path in (
+        ("catalog", PARTS_CSV),
+        ("embeddings", EMBEDDINGS_NPY),
+        ("index", FAISS_INDEX),
+    ):
+        if path.stat().st_size == 0:
+            raise ValueError(f"Generated artifact is empty: {path.name}")
+        digest = hashlib.sha256()
+        _hash_file(path, digest)
+        fingerprints[name] = digest.hexdigest()
+    return fingerprints
+
+
 def pipeline_is_current() -> bool:
-    """Reject missing or stale generated catalogs, embeddings, and indexes."""
-    required = (PARTS_CSV, EMBEDDINGS_NPY, FAISS_INDEX, PIPELINE_MANIFEST)
-    if not all(path.exists() for path in required):
-        return False
+    """Reject missing, stale or subsequently changed generated artifacts."""
     try:
         manifest = json.loads(PIPELINE_MANIFEST.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return False
+        return (
+            manifest.get("schema_version") == PIPELINE_SCHEMA_VERSION
+            and manifest.get("source_fingerprint") == catalog_fingerprint()
+            and manifest.get("embedding_model") == EMBEDDING_MODEL
+            and type(manifest.get("row_count")) is int
+            and manifest["row_count"] > 0
+            and manifest.get("artifact_fingerprints") == _artifact_fingerprints()
+        )
     except (OSError, ValueError, TypeError):
         return False
-    return (
-        manifest.get("schema_version") == PIPELINE_SCHEMA_VERSION
-        and manifest.get("source_fingerprint") == catalog_fingerprint()
-        and manifest.get("embedding_model") == EMBEDDING_MODEL
-        and isinstance(manifest.get("row_count"), int)
-        and manifest["row_count"] > 0
-    )
 
 
 def write_pipeline_manifest(row_count: int) -> dict[str, Any]:
-    """Record the inputs used only after the complete pipeline succeeds."""
-    if row_count <= 0:
-        raise ValueError("Cannot mark an empty catalog as pipeline-ready.")
+    """Record inputs and generated outputs after the complete pipeline succeeds."""
+    if type(row_count) is not int or row_count <= 0:
+        raise ValueError("Cannot mark a catalog with an invalid row count as pipeline-ready.")
     manifest: dict[str, Any] = {
         "schema_version": PIPELINE_SCHEMA_VERSION,
         "source_fingerprint": catalog_fingerprint(),
         "embedding_model": EMBEDDING_MODEL,
-        "row_count": int(row_count),
+        "row_count": row_count,
+        "artifact_fingerprints": _artifact_fingerprints(),
     }
-    PIPELINE_MANIFEST.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    # Publish only a complete manifest. A failed replacement leaves the old
+    # manifest in place, where artifact checks will reject inconsistent data.
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=PIPELINE_MANIFEST.parent,
+            prefix=PIPELINE_MANIFEST.name + ".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        temporary_path.replace(PIPELINE_MANIFEST)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
     return manifest
