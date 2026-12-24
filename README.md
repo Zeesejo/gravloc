@@ -64,6 +64,8 @@ Automated extraction is intentionally marked `requires_engineering_review`. A re
 
 If `data/raw/` has no PDFs, the pipeline copies `data/processed/parts_sample.csv`. All rows in that file use `source_kind=synthetic_demo` and `verification_status=unverified_synthetic`.
 
+The pipeline manifest records the source fingerprint, embedding model, and SHA-256 fingerprints of the generated catalog, embeddings, and FAISS index. If a generated file is missing, empty, changed, or associated with an older manifest schema, rebuild with `python run.py --mode pipeline`. Upgrading from manifest schema 2 to schema 3 requires a one-time rebuild. These checks detect inconsistent cached files; they do not establish supplier authenticity, engineering validity, or suitability for flight.
+
 ## Optional OpenAI assistant
 
 The application works without an OpenAI key. To enable model-generated answers, copy `.env.example` to `.env` and set:
