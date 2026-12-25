@@ -87,6 +87,8 @@ python -m compileall -q config.py run.py src demo tests
 
 The tests cover extraction, embedding text, filtered search and verification warnings, no-key grounded answers, pipeline freshness, and real RFQ PDF generation.
 
+For CI and contributor checks without downloading a language model, install `python -m pip install -r requirements-test.txt` instead of the full runtime dependencies, then run `python -m pytest -q`. The offline suite includes a real FAISS index round trip using deterministic fixture embeddings. It does not evaluate the production embedding model or require external API credentials.
+
 ## Engineering and procurement guardrails
 
 - Similarity scores are search-ranking signals, not compatibility or compliance scores.
