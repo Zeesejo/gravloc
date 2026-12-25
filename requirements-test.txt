@@ -1,0 +1,9 @@
+# Offline regression tests use an injected model and no API keys.
+-c requirements.txt
+pdfplumber
+pandas
+numpy
+python-dotenv
+faiss-cpu
+fpdf2
+pytest
