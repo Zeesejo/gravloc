@@ -92,6 +92,7 @@ For CI and contributor checks without downloading a language model, install `pyt
 ## Engineering and procurement guardrails
 
 - Similarity scores are search-ranking signals, not compatibility or compliance scores.
+- The programmatic mass, power, and radiation filters accept finite nonnegative bounds (including numeric strings); omitted or `None` bounds are unset. Invalid bounds raise an error instead of being silently dropped. Records with missing, nonnumeric, negative, or non-finite measurements cannot pass an active numeric constraint.
 - Synthetic records are always labelled and never presented as supplier-verified data.
 - Extracted values retain their source filename and require engineering review.
 - Qualification, radiation, environmental, interface, export-control, lead-time, price, and availability claims require supplier confirmation.
