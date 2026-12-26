@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any, Dict, List, Mapping
 
 import numpy as np
@@ -58,11 +59,36 @@ def _python_value(value: Any) -> Any:
 
 
 def _number(value: Any) -> float | None:
+    """Return a finite, nonnegative measurement or bound, if available."""
     value = _python_value(value)
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
+    if value is None or isinstance(value, (bool, np.bool_)):
         return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) and number >= 0 else None
+
+
+NUMERIC_FILTERS = (
+    ("max_mass_kg", "mass_kg", "max"),
+    ("max_power_w", "power_w", "max"),
+    ("min_radiation_krad", "radiation_tolerance_krad", "min"),
+)
+
+
+def _validated_filters(filters: Mapping[str, Any] | None) -> Dict[str, Any]:
+    """Parse active constraints once; an invalid bound is never silently ignored."""
+    validated = dict(filters or {})
+    for filter_name, _, _ in NUMERIC_FILTERS:
+        raw_limit = validated.get(filter_name)
+        if raw_limit is None:
+            continue
+        limit = _number(raw_limit)
+        if limit is None:
+            raise ValueError(f"{filter_name} must be a finite nonnegative number or None.")
+        validated[filter_name] = limit
+    return validated
 
 
 def _matches_filters(row: Mapping[str, Any], filters: Mapping[str, Any]) -> bool:
@@ -71,13 +97,8 @@ def _matches_filters(row: Mapping[str, Any], filters: Mapping[str, Any]) -> bool
         if str(row.get("product_type") or "").strip().lower() != product_type:
             return False
 
-    numeric_rules = (
-        ("max_mass_kg", "mass_kg", "max"),
-        ("max_power_w", "power_w", "max"),
-        ("min_radiation_krad", "radiation_tolerance_krad", "min"),
-    )
-    for filter_name, field_name, direction in numeric_rules:
-        limit = _number(filters.get(filter_name))
+    for filter_name, field_name, direction in NUMERIC_FILTERS:
+        limit = filters.get(filter_name)
         if limit is None:
             continue
         actual = _number(row.get(field_name))
@@ -93,11 +114,18 @@ def search(
     top_k: int = 5,
     filters: Mapping[str, Any] | None = None,
 ) -> List[Dict[str, Any]]:
-    """Rank records; similarity and filters are not compliance determinations."""
+    """Rank records; similarity and filters are not compliance determinations.
+
+    Numeric constraints accept finite nonnegative numbers (including numeric strings)
+    or None to leave a constraint unset. An invalid bound raises ValueError before
+    model loading. Records with missing or invalid values for an active constraint
+    cannot pass that constraint.
+    """
     if not query or not query.strip():
         raise ValueError("Search query must not be empty.")
     if top_k <= 0:
         raise ValueError("top_k must be greater than zero.")
+    filters = _validated_filters(filters)
     _load_resources()
 
     candidate_count = len(_df)
