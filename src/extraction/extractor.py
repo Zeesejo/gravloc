@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
@@ -23,9 +25,18 @@ PATTERNS = {
     "qualification_status": r"(?:Qualification(?:\s+Status)?|Heritage)[:\s]+(.+?)(?:\n|$)",
     "certifications": r"(?:Certifications?|Standards?|Compliance)[:\s]+(.+?)(?:\n|$)",
     "lead_time_weeks": r"(?:Lead\s+Time)[:\s]+([\d.]+)\s*weeks?",
-    "unit_price_usd": r"(?:Unit\s+Price|Price)[:\s]+(?:USD|US\$|\$)?\s*([\d,.]+)",
     "source_url": r"(?:Datasheet\s+URL|Source\s+URL)[:\s]+(https?://\S+)",
 }
+
+# Accept only scalar price lines explicitly denominated in US dollars.
+# A bare dollar sign can refer to several currencies; never infer or convert it.
+_USD_AMOUNT = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,2})?"
+_USD_PRICE_LINE = re.compile(
+    rf"[ \t]*(?:Unit[ \t]+Price|Price)(?:[ \t]*:[ \t]*|[ \t]+)"
+    rf"(?:(?:USD[ \t]+|US\$[ \t]*)(?P<prefix>{_USD_AMOUNT})|"
+    rf"(?P<suffix>{_USD_AMOUNT})[ \t]+USD)[ \t]*",
+    re.IGNORECASE,
+)
 
 PRODUCT_TYPE_KEYWORDS = {
     "reaction wheel": ("reaction wheel", "momentum wheel"),
@@ -45,7 +56,6 @@ NUMERIC_FIELDS = {
     "supply_voltage_v",
     "radiation_tolerance_krad",
     "lead_time_weeks",
-    "unit_price_usd",
 }
 
 
@@ -55,6 +65,21 @@ def _infer_product_type(text: str) -> str:
         if any(keyword in text_lower for keyword in keywords):
             return product_type
     return "unknown"
+
+
+def _extract_usd_price(text: str) -> float | None:
+    """Return one explicit USD amount, or unknown when the price is ambiguous."""
+    amounts = set()
+    for line in text.splitlines():
+        match = _USD_PRICE_LINE.fullmatch(line)
+        if match:
+            amount = match.group("prefix") or match.group("suffix")
+            amounts.add(Decimal(amount.replace(",", "")))
+
+    if len(amounts) != 1:
+        return None
+    price = float(amounts.pop())
+    return price if math.isfinite(price) else None
 
 
 def _extract_with_regex(text: str) -> dict:
@@ -69,6 +94,7 @@ def _extract_with_regex(text: str) -> dict:
             except ValueError:
                 value = None
         record[field] = value
+    record["unit_price_usd"] = _extract_usd_price(text)
     return record
 
 
