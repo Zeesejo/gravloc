@@ -95,4 +95,4 @@ For CI and contributor checks without downloading a language model, install `pyt
 - Synthetic records are always labelled and never presented as supplier-verified data.
 - Extracted values retain their source filename and require engineering review.
 - Qualification, radiation, environmental, interface, export-control, lead-time, price, and availability claims require supplier confirmation.
-- Generated RFQs are supplier-neutral enquiries. They do not reserve stock, authorize a purchase, or certify part suitability.
+- Each generated PDF has a unique filename, including when multiple RFQs reference the same part on the same day. Generated RFQs are supplier-neutral enquiries. They do not reserve stock, authorize a purchase, or certify part suitability.
