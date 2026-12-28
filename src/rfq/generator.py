@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import date
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Dict
 
 from fpdf import FPDF
@@ -61,7 +62,7 @@ def _pdf_text(value) -> str:
 
 
 def generate_rfq_pdf(part: Dict, customer: Dict, output_dir: Path | None = None) -> Path:
-    """Generate a confirmation-oriented PDF without implying a chosen supplier."""
+    """Generate a separate confirmation-oriented PDF for each RFQ draft."""
     pdf = RFQPdf()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
@@ -135,8 +136,18 @@ def generate_rfq_pdf(part: Dict, customer: Dict, output_dir: Path | None = None)
 
     target_dir = Path(output_dir or OUTPUT_DIR)
     target_dir.mkdir(parents=True, exist_ok=True)
-    output_path = target_dir / f"RFQ_{date.today():%Y%m%d}_{_safe_part_number(part.get('part_number'))}.pdf"
-    pdf.output(str(output_path))
+    prefix = f"RFQ_{date.today():%Y%m%d}_{_safe_part_number(part.get('part_number'))}_"
+    content = pdf.output()
+    # Reserve a distinct file even if concurrent requests name the same part.
+    output_path = None
+    try:
+        with NamedTemporaryFile(dir=target_dir, prefix=prefix, suffix=".pdf", delete=False) as output:
+            output_path = Path(output.name)
+            output.write(content)
+    except OSError:
+        if output_path is not None:
+            output_path.unlink(missing_ok=True)
+        raise
     return output_path
 
 
