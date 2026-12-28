@@ -62,9 +62,11 @@ python run.py --mode pipeline
 
 Automated extraction is intentionally marked `requires_engineering_review`. A readable PDF is not evidence that the parser interpreted a value correctly, and a field extracted from a datasheet is not automatically proof of qualification, compliance, availability, or suitability.
 
+The PDF price parser accepts a single, explicit USD amount on a `Price` or `Unit Price` line (for example, `USD 1,200.50`, `US$120`, or `120 USD`). Bare amounts, ambiguous dollar signs, non-USD currencies, ranges, lot prices, malformed numbers, and conflicting USD amounts are left unknown. No currency conversion is performed.
+
 If `data/raw/` has no PDFs, the pipeline copies `data/processed/parts_sample.csv`. All rows in that file use `source_kind=synthetic_demo` and `verification_status=unverified_synthetic`.
 
-The pipeline manifest records the source fingerprint, embedding model, and SHA-256 fingerprints of the generated catalog, embeddings, and FAISS index. If a generated file is missing, empty, changed, or associated with an older manifest schema, rebuild with `python run.py --mode pipeline`. Upgrading from manifest schema 2 to schema 3 requires a one-time rebuild. These checks detect inconsistent cached files; they do not establish supplier authenticity, engineering validity, or suitability for flight.
+The pipeline manifest records the source fingerprint, embedding model, and SHA-256 fingerprints of the generated catalog, embeddings, and FAISS index. If a generated file is missing, empty, changed, or associated with an older manifest schema, rebuild with `python run.py --mode pipeline`. Upgrading to manifest schema 4 requires a one-time rebuild so earlier inferred USD amounts are not reused. These checks detect inconsistent cached files; they do not establish supplier authenticity, engineering validity, or suitability for flight.
 
 ## Optional OpenAI assistant
 

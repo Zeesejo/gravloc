@@ -31,7 +31,7 @@ MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("HF_HOME", str(MODEL_CACHE_DIR))
 os.environ.setdefault("HF_HUB_CACHE", str(MODEL_CACHE_DIR / "hub"))
 os.environ.setdefault("HF_XET_CACHE", str(MODEL_CACHE_DIR / "xet"))
-PIPELINE_SCHEMA_VERSION = 3
+PIPELINE_SCHEMA_VERSION = 4
 
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2").strip()
 LLM_BACKEND = os.getenv("LLM_BACKEND", "openai").strip().lower()
